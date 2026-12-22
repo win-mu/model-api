@@ -53,8 +53,9 @@ const p2 = Api.parseDualChannelReply('Hello there!');
 ok(p2.spokenText === 'Hello there!' && p2.tipText === '', 'no tip');
 
 console.log('\n[3] PROVIDERS / mode constants');
-ok(Array.isArray(Api.PROVIDERS) && Api.PROVIDERS.length === 9, '9 provider presets');
+ok(Array.isArray(Api.PROVIDERS) && Api.PROVIDERS.length === 10, '10 provider presets');
 ok(Api.PROVIDERS.every((p) => p.id && p.label !== undefined), 'presets have id/label');
+ok(Api.PROVIDERS.some((p) => p.id === 'anthropic'), 'anthropic preset present');
 ok(Api.ASR_MODES.join(',') === 'auto,deepseek,openai,browser', 'asr modes');
 ok(Api.TTS_MODES.join(',') === 'auto,deepseek,openai,browser', 'tts modes');
 
@@ -169,6 +170,90 @@ async function runAsr(cfg, responders) {
     [() => makeRes(429, { error: 'rate limited' })]
   );
   ok(out.err && /限流/.test(out.err.message), 'HTTP error translated to readable Chinese');
+
+  console.log('\n[6] Anthropic Messages protocol (Claude)');
+  const anthropicCfg = {
+    api_key: 'sk-ant-xxx',
+    base_url: 'https://api.anthropic.com',
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    asr_mode: 'auto',
+    tts_mode: 'auto',
+    tts_voice: 'stella'
+  };
+  ok(Api.isAnthropicStyle(anthropicCfg) === true, 'isAnthropicStyle detects provider');
+  ok(Api.isAnthropicStyle({ provider: 'custom', base_url: 'https://api.anthropic.com/v1' }) === true, 'detects by base_url too');
+  ok(Api.resolveBase('https://api.anthropic.com').prefix === 'https://api.anthropic.com/v1', 'anthropic base -> +/v1');
+
+  // chatWithTutor over Messages protocol
+  calls.length = 0;
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts, headers: opts.headers, body: JSON.parse(opts.body) });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { type: 'message', content: [{ type: 'text', text: "Sure, let's chat!" }] };
+      },
+      async text() { return '{}'; }
+    };
+  };
+  const memData = {
+    user_profile: { target_language: 'English', native_language: 'Chinese' },
+    expression_memory: { weak_words: [], common_mistakes: [], saved_chunks: [] },
+    recent_topic: 'travel'
+  };
+  const reply = await Api.chatWithTutor(
+    [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: 'how are you' }
+    ],
+    memData,
+    anthropicCfg
+  );
+  ok(calls.length === 1, 'single chat request');
+  ok(calls[0].url === 'https://api.anthropic.com/v1/messages', 'POST /v1/messages endpoint');
+  ok(calls[0].headers['x-api-key'] === 'sk-ant-xxx', 'x-api-key header');
+  ok(calls[0].headers['anthropic-version'] === '2023-06-01', 'anthropic-version header');
+  ok(calls[0].headers['anthropic-dangerous-direct-browser-access'] === 'true', 'browser CORS header');
+  ok(!calls[0].headers.Authorization, 'no Bearer Authorization header');
+  ok(typeof calls[0].body.system === 'string' && calls[0].body.system.length > 0, 'system as top-level field');
+  ok(calls[0].body.messages.every((m) => m.role === 'user' || m.role === 'assistant'), 'only user/assistant messages');
+  ok(calls[0].body.messages.length === 3, 'conversation messages preserved');
+  ok(!('response_format' in calls[0].body), 'no OpenAI response_format for Claude');
+  ok(calls[0].body.model === 'claude-sonnet-4-5', 'model passed through');
+  ok(reply.spokenText === "Sure, let's chat!" && reply.tipText === '', 'anthropic content[] blocks joined & parsed');
+
+  // testChatConnection over Messages protocol
+  calls.length = 0;
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts, body: JSON.parse(opts.body) });
+    return {
+      ok: true,
+      status: 200,
+      async json() { return { content: [{ type: 'text', text: 'OK' }] }; },
+      async text() { return '{}'; }
+    };
+  };
+  const conn = await Api.testChatConnection(anthropicCfg);
+  ok(conn === 'OK', 'testChatConnection parses Claude response');
+  ok(calls[0].url === 'https://api.anthropic.com/v1/messages', 'connection test uses /messages');
+
+  // Anthropic has no voice endpoints -> clear guidance instead of two 404s
+  calls.length = 0;
+  global.fetch = async () => { calls.push('called'); throw new Error('should not fetch'); };
+  out = await runAsr(anthropicCfg, []);
+  ok(out.err && /浏览器本地模式/.test(out.err.message) && calls.length === 0, 'anthropic asr auto -> clear guidance, no fetch');
+  out = await runTts(anthropicCfg, []);
+  ok(out.err && /浏览器本地模式/.test(out.err.message) && calls.length === 0, 'anthropic tts auto -> clear guidance, no fetch');
+
+  // Anthropic error shape {type:'error',error:{message}} translated
+  out = await runAsr(
+    { ...anthropicCfg, asr_mode: 'openai' },
+    [() => makeRes(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })]
+  );
+  ok(out.err && /API Key 无效/.test(out.err.message), 'anthropic auth error translated');
 
   console.log(`\n===== RESULT: ${pass} passed, ${fail} failed =====`);
   process.exit(fail ? 1 : 0);

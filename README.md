@@ -14,17 +14,21 @@ model-api/
 
 ## 特性
 
-1. **服务商预设**（`PROVIDERS`）：DeepSeek / Kimi 月之暗面 / 阿里通义千问 / 智谱 GLM / OpenAI / OpenRouter / 硅基流动 / Ollama 本地 / 自定义，共 9 项，含默认 Base URL 与模型名。
-2. **智能 Base URL 解析**（`resolveBase` / `normalizeBaseUrl`）：
+1. **服务商预设**（`PROVIDERS`，共 10 项）：DeepSeek / **Anthropic Claude（Messages 协议）** / Kimi 月之暗面 / 阿里通义千问 / 智谱 GLM / OpenAI / OpenRouter / 硅基流动 / Ollama 本地 / 自定义，含默认 Base URL 与模型名。
+2. **双协议支持**：
+   - **OpenAI 协议**（`/chat/completions`，`Authorization: Bearer`）：覆盖上表除 Anthropic 外的所有服务商。
+   - **Anthropic Messages 协议**（`POST /v1/messages`，`x-api-key` + `anthropic-version` 头，`system` 顶层字段，`content[]` 数组返回）：选择 Anthropic 预设或 Base URL 含 `anthropic` 时自动切换，含浏览器 CORS 所需的 `anthropic-dangerous-direct-browser-access` 头；`response_format`（json_object）对 Claude 自动跳过。Claude Code 的底层就是这套协议，任何 Anthropic 协议的中转站把 Base URL 填进去即可。
+3. **智能 Base URL 解析**（`resolveBase` / `normalizeBaseUrl`）：
    - 裸域名自动补 `/v1`：`https://api.deepseek.com` → `https://api.deepseek.com/v1/chat/completions`
    - 已带路径原样保留：`https://open.bigmodel.cn/api/paas/v4`、`https://dashscope.aliyuncs.com/compatible-mode/v1`
    - 用户无需理解 `/v1`，填什么都能拼对。
-3. **ASR / TTS 双风格自动降级**：
+4. **ASR / TTS 双风格自动降级**：
    - DeepSeek 风格：`POST /v1/tools/asr`、`POST /v1/tools/tts`
    - OpenAI 兼容风格：`POST /audio/transcriptions`、`POST /audio/speech`
    - `auto` 模式按服务商选优先级，遇 404/405/501 自动换另一种风格重试。
-4. **统一错误翻译**（`translateHttpError`）：401/402/403/404/405/429/5xx 中文可读提示。
-5. **双通道输出解析**（`parseDualChannelReply`）：把模型回复按 `---TIP---` 拆成「可朗读正文」与「纠错提示」两段（口语练习场景专用，通用场景可忽略）。
+   - Anthropic 无语音接口：`auto` 模式直接给出「切换浏览器本地」的明确提示（不发无效请求）。
+5. **统一错误翻译**（`translateHttpError`）：401/402/403/404/405/429/5xx 中文可读提示（含 Anthropic 的 `{error:{message}}` 结构）。
+6. **双通道输出解析**（`parseDualChannelReply`）：把模型回复按 `---TIP---` 拆成「可朗读正文」与「纠错提示」两段（口语练习场景专用，通用场景可忽略）。
 
 ## 快速使用
 
@@ -80,4 +84,4 @@ model-api/
 node test/test-api.js
 ```
 
-覆盖：URL 解析 14 项、双通道解析、ASR 风格选择与 404 降级、TTS 端点与载荷、模式互斥，共 30+ 项断言。
+覆盖：URL 解析、双通道解析、10 家预设、ASR 风格选择与 404 降级、TTS 端点与载荷、模式互斥、**Anthropic Messages 协议 20 项**，共 56 项断言。

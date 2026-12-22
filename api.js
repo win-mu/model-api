@@ -8,6 +8,7 @@
    */
   const PROVIDERS = [
     { id: 'deepseek', label: 'DeepSeek', base_url: 'https://api.deepseek.com', model: 'deepseek-chat' },
+    { id: 'anthropic', label: 'Anthropic Claude（Messages 协议）', base_url: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
     { id: 'moonshot', label: 'Kimi 月之暗面', base_url: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
     { id: 'dashscope', label: '阿里通义千问', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
     { id: 'zhipu', label: '智谱 GLM', base_url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
@@ -86,6 +87,112 @@
       String(apiConfig.provider || '') === 'deepseek' ||
       String(apiConfig.base_url || '').includes('deepseek');
     return isDs ? ['deepseek', 'openai'] : ['openai', 'deepseek'];
+  }
+
+  /**
+   * Anthropic Messages protocol support (Claude / Claude Code relays).
+   * Anthropic is NOT OpenAI-compatible: POST /v1/messages with x-api-key header,
+   * system prompt as a top-level field, and content returned as an array of blocks.
+   */
+  function isAnthropicStyle(apiConfig) {
+    return (
+      String((apiConfig && apiConfig.provider) || '') === 'anthropic' ||
+      String((apiConfig && apiConfig.base_url) || '').includes('anthropic')
+    );
+  }
+
+  const ANTHROPIC_VERSION = '2023-06-01';
+
+  function buildChatEndpoint(apiConfig) {
+    const eps = getEndpoints(apiConfig.base_url);
+    return isAnthropicStyle(apiConfig) ? `${eps.prefix}/messages` : eps.chat;
+  }
+
+  function buildChatHeaders(apiConfig) {
+    if (isAnthropicStyle(apiConfig)) {
+      return {
+        'x-api-key': apiConfig.api_key.trim(),
+        'anthropic-version': ANTHROPIC_VERSION,
+        // Required for direct browser (CORS) access to api.anthropic.com
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'Content-Type': 'application/json'
+      };
+    }
+    return {
+      Authorization: `Bearer ${apiConfig.api_key.trim()}`,
+      'Content-Type': 'application/json'
+    };
+  }
+
+  /**
+   * opts: { system, messages, temperature, max_tokens, jsonMode }
+   * jsonMode (response_format json_object) is OpenAI-only and silently skipped for Anthropic.
+   */
+  function buildChatBody(apiConfig, opts) {
+    const o = opts || {};
+    const model = apiConfig.model || 'deepseek-chat';
+    const messages = Array.isArray(o.messages) ? o.messages : [];
+
+    if (isAnthropicStyle(apiConfig)) {
+      const systemParts = [];
+      if (o.system) systemParts.push(String(o.system));
+      const convo = [];
+      for (const m of messages) {
+        if (m.role === 'system') systemParts.push(String(m.content || ''));
+        else convo.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') });
+      }
+      const body = {
+        model,
+        max_tokens: o.max_tokens || 1024,
+        messages: convo
+      };
+      if (o.temperature !== undefined && o.temperature !== null) body.temperature = o.temperature;
+      if (systemParts.length) body.system = systemParts.join('\n\n');
+      return body;
+    }
+
+    const body = {
+      model,
+      messages: o.system ? [{ role: 'system', content: o.system }, ...messages] : messages,
+      temperature: o.temperature,
+      max_tokens: o.max_tokens
+    };
+    if (o.jsonMode) body.response_format = { type: 'json_object' };
+    return body;
+  }
+
+  /** POST the chat request; returns the raw Response (network errors wrapped). */
+  async function postChat(apiConfig, opts) {
+    try {
+      return await fetch(buildChatEndpoint(apiConfig), {
+        method: 'POST',
+        headers: buildChatHeaders(apiConfig),
+        body: JSON.stringify(buildChatBody(apiConfig, opts))
+      });
+    } catch (err) {
+      throw new Error(`对话网络请求失败：${err.message || '请检查网络'}`);
+    }
+  }
+
+  /** Parse a chat Response into plain text; throws translated errors on !ok. */
+  async function parseChatResponse(response) {
+    if (!response.ok) {
+      const detail = await readErrorMessage(response);
+      throw new Error(translateHttpError(response.status, detail));
+    }
+    const json = await response.json();
+    if (Array.isArray(json.content)) {
+      // Anthropic Messages: content = [{ type: 'text', text }, ...]
+      return json.content
+        .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n')
+        .trim();
+    }
+    if (json && json.choices && json.choices[0] && json.choices[0].message) {
+      return String(json.choices[0].message.content || '').trim();
+    }
+    return '';
   }
 
   async function readErrorMessage(response) {
@@ -214,6 +321,9 @@
     if (mode === 'browser') {
       throw new Error('当前为「浏览器本地识别」模式，不会调用云端 ASR 接口');
     }
+    if (isAnthropicStyle(apiConfig) && mode === 'auto') {
+      throw new Error('Anthropic Claude 没有语音识别接口，请在设置中把「语音识别」切换为浏览器本地模式');
+    }
 
     const eps = getEndpoints(apiConfig.base_url);
     const styles = pickVoiceStyles(mode, apiConfig);
@@ -268,54 +378,26 @@
   }
 
   /**
-   * Chat Completion — POST /chat/completions
+   * Chat — OpenAI style POST /chat/completions or Anthropic style POST /messages,
+   * chosen automatically from apiConfig.provider / base_url.
    */
   async function chatWithTutor(historyMessages, memoryData, apiConfig) {
     assertApiKey(apiConfig);
-    const { chat } = getEndpoints(apiConfig.base_url);
     const systemPrompt = buildTutorSystemPrompt(memoryData);
 
     // Keep recent 16 messages for low latency and natural context
     const recent = (historyMessages || []).slice(-16).map((m) => ({
       role: m.role,
-      content: m.role === 'assistant' ? m.content : m.content
+      content: m.content
     }));
 
-    const payload = {
-      model: apiConfig.model || 'deepseek-chat',
-      messages: [{ role: 'system', content: systemPrompt }, ...recent],
+    const response = await postChat(apiConfig, {
+      system: systemPrompt,
+      messages: recent,
       temperature: 0.75,
       max_tokens: 260
-    };
-
-    let response;
-    try {
-      response = await fetch(chat, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiConfig.api_key.trim()}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
-    } catch (err) {
-      throw new Error(`对话网络请求失败：${err.message || '请检查网络'}`);
-    }
-
-    if (!response.ok) {
-      const detail = await readErrorMessage(response);
-      throw new Error(translateHttpError(response.status, detail));
-    }
-
-    const result = await response.json();
-    const rawReply =
-      result &&
-      result.choices &&
-      result.choices[0] &&
-      result.choices[0].message &&
-      result.choices[0].message.content
-        ? result.choices[0].message.content
-        : '';
+    });
+    const rawReply = await parseChatResponse(response);
 
     const parsed = parseDualChannelReply(rawReply);
     if (!parsed.spokenText) {
@@ -338,6 +420,9 @@
     const mode = TTS_MODES.includes(apiConfig.tts_mode) ? apiConfig.tts_mode : 'auto';
     if (mode === 'browser') {
       throw new Error('当前为「浏览器本地朗读」模式，不会调用云端 TTS 接口');
+    }
+    if (isAnthropicStyle(apiConfig) && mode === 'auto') {
+      throw new Error('Anthropic Claude 没有语音合成接口，请在设置中把「语音朗读」切换为浏览器本地模式');
     }
 
     const eps = getEndpoints(apiConfig.base_url);
@@ -401,7 +486,6 @@
    */
   async function extractMemorySummary(historyMessages, memoryData, apiConfig) {
     assertApiKey(apiConfig);
-    const { chat } = getEndpoints(apiConfig.base_url);
 
     const userTurns = (historyMessages || []).filter((m) => m.role === 'user');
     if (userTurns.length === 0) {
@@ -448,34 +532,20 @@
 
     const userMessage = `【已有记忆摘要（用于判断是否重复出现）】\n${existingHint}\n\n【本轮对话记录】\n${transcriptLines}`;
 
-    const basePayload = {
-      model: apiConfig.model || 'deepseek-chat',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userMessage }
-      ],
-      temperature: 0.2,
-      max_tokens: 900
-    };
-
-    const callOnce = async (withJsonMode) => {
-      const body = withJsonMode
-        ? { ...basePayload, response_format: { type: 'json_object' } }
-        : basePayload;
-      return fetch(chat, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiConfig.api_key.trim()}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
+    const callOnce = async (withJsonMode) =>
+      postChat(apiConfig, {
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userMessage }],
+        temperature: 0.2,
+        max_tokens: 900,
+        jsonMode: withJsonMode
       });
-    };
 
     let response;
     try {
       response = await callOnce(true);
       // Fallback if a custom OpenAI-compatible endpoint rejects response_format
+      // (Anthropic never receives response_format, so this only affects OpenAI-style gateways)
       if (!response.ok && response.status === 400) {
         response = await callOnce(false);
       }
@@ -483,46 +553,18 @@
       throw new Error(`复盘请求失败：${err.message || '请检查网络'}`);
     }
 
-    if (!response.ok) {
-      const detail = await readErrorMessage(response);
-      throw new Error(translateHttpError(response.status, detail));
-    }
-
-    const result = await response.json();
-    const rawContent =
-      result &&
-      result.choices &&
-      result.choices[0] &&
-      result.choices[0].message &&
-      result.choices[0].message.content
-        ? result.choices[0].message.content
-        : '';
-
+    const rawContent = await parseChatResponse(response);
     return global.TutorStorage.extractJsonFromLLM(rawContent);
   }
 
   async function testChatConnection(apiConfig) {
     assertApiKey(apiConfig);
-    const { chat } = getEndpoints(apiConfig.base_url);
-    const response = await fetch(chat, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiConfig.api_key.trim()}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: apiConfig.model || 'deepseek-chat',
-        messages: [{ role: 'user', content: 'Say "OK" in one word.' }],
-        max_tokens: 10
-      })
+    const response = await postChat(apiConfig, {
+      messages: [{ role: 'user', content: 'Say "OK" in one word.' }],
+      max_tokens: 20
     });
-
-    if (!response.ok) {
-      const detail = await readErrorMessage(response);
-      throw new Error(translateHttpError(response.status, detail));
-    }
-    const json = await response.json();
-    return json.choices?.[0]?.message?.content?.trim() || 'OK';
+    const text = await parseChatResponse(response);
+    return text || 'OK';
   }
 
   global.TutorApi = {
@@ -530,6 +572,7 @@
     PROVIDERS,
     ASR_MODES,
     TTS_MODES,
+    isAnthropicStyle,
     resolveBase,
     normalizeBaseUrl,
     getEndpoints,
